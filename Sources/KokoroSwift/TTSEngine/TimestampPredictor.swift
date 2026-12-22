@@ -15,7 +15,7 @@ class TimestampPredictor {
      Equivalent to dividing pred_dur frames by 40 to get timestamp in seconds.
      We will count nice round half-frames, so the divisor is 80.
     */
-    guard tokens.count > 0, predictionDuration.shape[0] >= 3 else {
+    guard tokens.count > 0, predictionDuration.ndim >= 1, predictionDuration.shape[0] >= 3 else {
       // We expect at least 3: <bos>, token, <eos>
       return
     }

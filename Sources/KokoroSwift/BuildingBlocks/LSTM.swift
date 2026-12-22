@@ -147,10 +147,13 @@ class LSTM: Module {
       currentCell = f * currentCell + i * g
       currentHidden = o * MLX.tanh(currentCell)
 
-      // Insert at beginning to maintain original sequence order
-      allCell.insert(currentCell, at: 0)
-      allHidden.insert(currentHidden, at: 0)
+      allCell.append(currentCell)
+      allHidden.append(currentHidden)
     }
+
+    // Append+reverse is output-identical to insert-at-0 and avoids quadratic prepend.
+    allHidden.reverse()
+    allCell.reverse()
 
     return (MLX.stacked(allHidden, axis: -2), MLX.stacked(allCell, axis: -2))
   }
@@ -170,6 +173,30 @@ class LSTM: Module {
       input = x
     }
 
+    let shape = input.shape
+    guard shape.count >= 3 else {
+      let emptyOutput = MLXArray.zeros([0, 0, hiddenSize * 2])
+      let emptyState = MLXArray.zeros([0, hiddenSize])
+      return (emptyOutput, ((emptyState, emptyState), (emptyState, emptyState)))
+    }
+
+    let batchSize = shape[0]
+    let seqLen = shape[shape.count - 2]
+    guard seqLen > 0 else {
+      let emptyOutput = MLXArray.zeros([batchSize, 0, hiddenSize * 2], dtype: input.dtype)
+      let finalForwardHidden = hiddenForward ?? MLXArray.zeros([batchSize, hiddenSize], dtype: input.dtype)
+      let finalForwardCell = cellForward ?? MLXArray.zeros([batchSize, hiddenSize], dtype: input.dtype)
+      let finalBackwardHidden = hiddenBackward ?? MLXArray.zeros([batchSize, hiddenSize], dtype: input.dtype)
+      let finalBackwardCell = cellBackward ?? MLXArray.zeros([batchSize, hiddenSize], dtype: input.dtype)
+      return (
+        emptyOutput,
+        (
+          (finalForwardHidden, finalForwardCell),
+          (finalBackwardHidden, finalBackwardCell)
+        )
+      )
+    }
+
     let (forwardHidden, forwardCell) = forwardDirection(
       input,
       hidden: hiddenForward,
@@ -183,6 +210,18 @@ class LSTM: Module {
     )
 
     let output = MLX.concatenated([forwardHidden, backwardHidden], axis: -1)
+
+    guard forwardHidden.ndim >= 3,
+          forwardCell.ndim >= 3,
+          backwardHidden.ndim >= 3,
+          backwardCell.ndim >= 3,
+          forwardHidden.dim(1) > 0,
+          forwardCell.dim(1) > 0,
+          backwardHidden.dim(1) > 0,
+          backwardCell.dim(1) > 0 else {
+      let emptyState = MLXArray.zeros([batchSize, hiddenSize], dtype: input.dtype)
+      return (output, ((emptyState, emptyState), (emptyState, emptyState)))
+    }
 
     return (
       output,

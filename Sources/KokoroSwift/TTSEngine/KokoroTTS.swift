@@ -30,6 +30,10 @@ public final class KokoroTTS {
     /// Thrown before alignment and decoder graph construction when a voice's
     /// predicted duration would exceed the caller's memory-safe frame budget.
     case durationLimitExceeded(totalFrames: Int, maximumFrames: Int)
+    /// Thrown when predicted phoneme durations are empty, negative, overflow,
+    /// or sum to zero frames (for example after an aborted GPU evaluation or
+    /// non-positive speed).
+    case invalidDurations
   }
   
   /// BERT model for encoding phoneme sequences
@@ -186,66 +190,99 @@ public final class KokoroTTS {
     predictTimestamps: Bool = true,
     maximumDurationFrames: Int = Constants.maxDurationFrames
   ) throws -> ([Float], [MToken]?) {
+    guard speed.isFinite, speed > 0 else {
+      throw KokoroTTSError.invalidDurations
+    }
+
     // Update language if it has changed
     try updateLanguageIfNeeded(language)
 
     // Start performance timing
     BenchmarkTimer.reset()
     BenchmarkTimer.startTimer(Constants.bm_TTS)
+    defer { BenchmarkTimer.stopTimer(Constants.bm_TTS) }
 
     // Step 1: Convert text to phonemes
     let (phonemizedText, tokenArray) = try phonemizeText(text)
-    
-    // Step 2: Tokenize and prepare input
-    let (paddedInputIds, attentionMask, inputLengths, textMask, inputIds) = try prepareInputTensors(phonemizedText)
-    
-    // Step 3: Extract style embeddings from voice
-    let (globalStyle, acousticStyle) = extractStyleEmbeddings(from: voice, tokenCount: inputIds.count)
-    
-    // Step 4: Encode text with BERT and predict duration
-    let durationFeatures = encodeBERTAndDuration(
-      inputIds: paddedInputIds,
-      attentionMask: attentionMask,
-      inputLengths: inputLengths,
-      textMask: textMask,
-      style: globalStyle
-    )
-    
-    // Step 5: Predict phoneme durations
-    let (predictedDurations, alignmentTarget) = try predictDurations(
-      features: durationFeatures,
-      batchSize: paddedInputIds.shape[1],
-      speed: speed,
-      maximumDurationFrames: maximumDurationFrames
-    )
-    
-    // Step 6: Generate aligned encodings
-    let alignedEncoding = durationFeatures.transposed(0, 2, 1).matmul(alignmentTarget)
-    
-    // Step 7: Predict prosody (F0, pitch)
-    let (f0Prediction, nPrediction) = prosodyPredictor.F0NTrain(x: alignedEncoding, s: globalStyle)
-    
-    // Step 8: Encode text for decoder
-    let textEncoding = textEncoder(paddedInputIds, inputLengths: inputLengths, m: textMask)
-    let asrFeatures = MLX.matmul(textEncoding, alignmentTarget)
-    
-    // Step 9: Generate audio
-    let audio = decoder(
-      asr: asrFeatures,
-      F0Curve: f0Prediction,
-      N: nPrediction,
-      s: acousticStyle
-    )[0]
-    
-    // Try to predict timestamp of each token if G2P processor returns tokens
-    if predictTimestamps, let tokenArray {
-      TimestampPredictor.preditTimestamps(tokens: tokenArray, predictionDuration: predictedDurations)
-    }
-    
-    // Stop performance timing
-    BenchmarkTimer.stopTimer(Constants.bm_TTS)
 
-    return (audio[0].asArray(Float.self), tokenArray)
+    // Scope MLX error collection here so host-synchronization boundaries
+    // (especially duration evaluation) fail immediately on a rejected Metal
+    // command buffer instead of feeding zeroed/stale GPU memory into downstream
+    // Swift indexing or preconditions.
+    return try MLX.withError { errorBox in
+      // Step 2: Tokenize and prepare input
+      let (paddedInputIds, attentionMask, inputLengths, textMask, inputIds) = try prepareInputTensors(phonemizedText)
+      try errorBox.check()
+
+      // Step 3: Extract style embeddings from voice
+      let (globalStyle, acousticStyle) = try extractStyleEmbeddings(from: voice, tokenCount: inputIds.count)
+      try errorBox.check()
+
+      // Step 4: Encode text with BERT and predict duration
+      let durationFeatures = encodeBERTAndDuration(
+        inputIds: paddedInputIds,
+        attentionMask: attentionMask,
+        inputLengths: inputLengths,
+        textMask: textMask,
+        style: globalStyle
+      )
+      try errorBox.check()
+
+      // Step 5: Predict phoneme durations
+      let (predictedDurations, alignmentTarget) = try predictDurations(
+        features: durationFeatures,
+        batchSize: paddedInputIds.shape[1],
+        speed: speed,
+        maximumDurationFrames: maximumDurationFrames,
+        errorBox: errorBox
+      )
+      try errorBox.check()
+
+      // Step 6: Generate aligned encodings
+      let alignedEncoding = durationFeatures.transposed(0, 2, 1).matmul(alignmentTarget)
+      try errorBox.check()
+
+      // Step 7: Predict prosody (F0, pitch)
+      let (f0Prediction, nPrediction) = prosodyPredictor.F0NTrain(x: alignedEncoding, s: globalStyle)
+      try errorBox.check()
+
+      // Step 8: Encode text for decoder
+      let textEncoding = textEncoder(paddedInputIds, inputLengths: inputLengths, m: textMask)
+      let asrFeatures = MLX.matmul(textEncoding, alignmentTarget)
+      try errorBox.check()
+
+      // Step 9: Generate audio
+      let decoded = decoder(
+        asr: asrFeatures,
+        F0Curve: f0Prediction,
+        N: nPrediction,
+        s: acousticStyle
+      )
+      try errorBox.check()
+      guard decoded.ndim >= 1, decoded.dim(0) > 0 else {
+        throw KokoroTTSError.invalidDurations
+      }
+      let audio = decoded[0]
+      try errorBox.check()
+
+      // Try to predict timestamp of each token if G2P processor returns tokens
+      if predictTimestamps, let tokenArray {
+        TimestampPredictor.preditTimestamps(tokens: tokenArray, predictionDuration: predictedDurations)
+        try errorBox.check()
+      }
+
+      guard audio.ndim >= 1, audio.dim(0) > 0 else {
+        throw KokoroTTSError.invalidDurations
+      }
+      let monoAudio = audio[0]
+      let floatAudio = monoAudio.dtype == .float32 ? monoAudio : monoAudio.asType(.float32)
+      floatAudio.eval()
+      try errorBox.check()
+      let samples = floatAudio.asArray(Float.self)
+      try errorBox.check()
+
+      return (samples, tokenArray)
+    }
   }
   
   /// Updates the G2P language if it differs from the current language.
@@ -315,9 +352,13 @@ public final class KokoroTTS {
   /// - Returns: Tuple of (globalStyle, acousticStyle)
   ///   - globalStyle: Style embedding for prosody/duration (indices 128+)
   ///   - acousticStyle: Style embedding for acoustic features (indices 0-127)
-  private func extractStyleEmbeddings(from voice: MLXArray, tokenCount: Int) -> (MLXArray, MLXArray) {
+  private func extractStyleEmbeddings(from voice: MLXArray, tokenCount: Int) throws -> (MLXArray, MLXArray) {
+    guard voice.ndim >= 3, voice.dim(0) > 0, voice.dim(1) > 0, voice.dim(2) >= 129 else {
+      throw KokoroTTSError.invalidDurations
+    }
     // Extract reference style from voice embedding
-    let referenceStyle = voice[tokenCount - 1, 0 ... 1, 0...]
+    let styleIndex = min(max(0, tokenCount - 1), voice.dim(0) - 1)
+    let referenceStyle = voice[styleIndex, 0 ... 1, 0...]
     
     // Split into global style (for prosody/duration) and acoustic style
     let globalStyle = referenceStyle[0 ... 1, 128...]
@@ -361,7 +402,8 @@ public final class KokoroTTS {
     features: MLXArray,
     batchSize: Int,
     speed: Float,
-    maximumDurationFrames: Int
+    maximumDurationFrames: Int,
+    errorBox: ErrorBox
   ) throws -> (MLXArray, MLXArray) {
     // Pass through LSTM
     let (lstmOutput, _) = predictorLSTM(features)
@@ -371,15 +413,22 @@ public final class KokoroTTS {
     
     // Convert to actual durations (clamped to minimum of 1 frame)
     let durationSigmoid = MLX.sigmoid(durationLogits).sum(axis: -1) / speed
-    let predictedDurations = MLX.clip(durationSigmoid.round(), min: 1).asType(.int32)[0]
+    let clippedDurations = MLX.clip(durationSigmoid.round(), min: 1).asType(.int32)
+    try errorBox.check()
+    guard clippedDurations.ndim >= 1, clippedDurations.dim(0) > 0 else {
+      throw KokoroTTSError.invalidDurations
+    }
+    let predictedDurations = clippedDurations[0]
+    try errorBox.check()
     
     // Create alignment matrix
     return (
       predictedDurations,
-      try createAlignmentTarget(
+      try Self.createAlignmentTarget(
         durations: predictedDurations,
         batchSize: batchSize,
-        maximumDurationFrames: maximumDurationFrames
+        maximumDurationFrames: maximumDurationFrames,
+        errorBox: errorBox
       )
     )
   }
@@ -390,25 +439,82 @@ public final class KokoroTTS {
   ///   - durations: Predicted duration for each phoneme
   ///   - batchSize: Size of the input batch
   /// - Returns: Alignment matrix [batchSize × totalFrames]
-  private func createAlignmentTarget(
+  static func createAlignmentTarget(
     durations: MLXArray,
     batchSize: Int,
-    maximumDurationFrames: Int
+    maximumDurationFrames: Int,
+    errorBox: ErrorBox? = nil
   ) throws -> MLXArray {
     // A single bulk read evaluates predicted durations once. The old implementation
     // read each duration separately, created an intermediate MLX indices array, then
     // evaluated one indexed scalar per output frame before filling this same Swift
     // matrix. Keeping the expansion in Swift removes those synchronization points.
-    let swiftDurations = durations.asArray(Int32.self)
-    let totalFrames = swiftDurations.reduce(into: 0) { $0 += Int($1) }
-    try Self.validateDurationBudget(
-      totalFrames: totalFrames,
+    let swiftDurations: [Int32]
+    if let errorBox {
+      try errorBox.check()
+      let int32Durations = durations.dtype == .int32 ? durations : durations.asType(.int32)
+      int32Durations.eval()
+      try errorBox.check()
+      swiftDurations = int32Durations.asArray(Int32.self)
+      try errorBox.check()
+    } else {
+      swiftDurations = try MLX.withError { box in
+        let int32Durations = durations.dtype == .int32 ? durations : durations.asType(.int32)
+        int32Durations.eval()
+        try box.check()
+        let values = int32Durations.asArray(Int32.self)
+        try box.check()
+        return values
+      }
+    }
+    _ = try Self.validateDurations(
+      swiftDurations,
+      rowCount: batchSize,
       maximumFrames: maximumDurationFrames
     )
     let alignment = Self.alignmentValues(durations: swiftDurations, rowCount: batchSize)
     
     let alignmentTarget = MLXArray(alignment.values).reshaped([batchSize, alignment.totalFrames])
+    if let errorBox {
+      try errorBox.check()
+    }
     return alignmentTarget.expandedDimensions(axis: 0)
+  }
+
+  /// Validates evaluated phoneme durations before constructing an alignment matrix.
+  /// Rejects empty, negative, overflowing, or zero-frame duration arrays so a
+  /// failed GPU read or degenerate prediction can never trap downstream in
+  /// `alignmentValues` or the prosody `LSTM`.
+  static func validateDurations(
+    _ durations: [Int32],
+    rowCount: Int,
+    maximumFrames: Int
+  ) throws -> Int {
+    guard rowCount >= durations.count, !durations.isEmpty else {
+      throw KokoroTTSError.invalidDurations
+    }
+    var totalFrames = 0
+    for duration in durations {
+      guard duration >= 0 else {
+        throw KokoroTTSError.invalidDurations
+      }
+      let (next, overflow) = totalFrames.addingReportingOverflow(Int(duration))
+      guard !overflow else {
+        throw KokoroTTSError.invalidDurations
+      }
+      totalFrames = next
+    }
+    guard maximumFrames > 0 else {
+      throw KokoroTTSError.durationLimitExceeded(
+        totalFrames: totalFrames,
+        maximumFrames: maximumFrames
+      )
+    }
+    guard totalFrames > 0 else {
+      throw KokoroTTSError.invalidDurations
+    }
+    try validateDurationBudget(totalFrames: totalFrames, maximumFrames: maximumFrames)
+    return totalFrames
   }
 
   /// Pure-Swift one-hot construction kept internal for exact, GPU-independent tests.
